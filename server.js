@@ -546,6 +546,27 @@ function isValidWebhookUrl(rawUrl) {
   return isValidWebhookTarget('webhook', rawUrl);
 }
 
+// SSRF second layer: the sync check above only inspects the hostname
+// string, so a public hostname resolving to a private IP (or DNS
+// rebinding) would slip through. Resolve the host and reject if ANY
+// resulting address is private/loopback/link-local. Non-URL targets
+// (token-style channels) and unresolvable hosts are left to the sync
+// check / the fetch itself, to avoid breaking legitimate setups on
+// networks where this resolver cannot see the target's DNS.
+async function webhookTargetResolvesPublic(rawTarget) {
+  try {
+    const checkUrl = String(rawTarget || '').split('@SEC')[0].trim();
+    const u = new URL(checkUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+    if (net.isIP(u.hostname)) return !isPrivateIpOrHost(u.hostname);
+    const records = await dns.promises.lookup(u.hostname, { all: true }).catch(() => []);
+    if (!records.length) return true;
+    return records.every(r => !isPrivateIpOrHost(r.address));
+  } catch (e) {
+    return true;
+  }
+}
+
 // 资源归属权鉴权辅助：确保用户只能管理自己名下的账号，admin 可管理全部
 function canUserAccessAccount(session, account) {
   if (!session || !account) return false;
@@ -564,6 +585,10 @@ async function sendNotification(settings, title, content, extraVars = {}) {
   if (notify.webhookUrl && !isValidWebhookTarget(channel, notify.webhookUrl)) {
     appendLog('Notify', `[安全拦截] 拒绝向私有/内网或非法协议地址发送 Webhook: ${notify.webhookUrl}`, 'error');
     return { success: false, message: '安全拦截：禁止向内网/本地私有地址或非法格式发送推送' };
+  }
+  if (notify.webhookUrl && !(await webhookTargetResolvesPublic(notify.webhookUrl))) {
+    appendLog('Notify', `[安全拦截] Webhook 域名解析到私有/内网地址，已拒绝发送: ${notify.webhookUrl}`, 'error');
+    return { success: false, message: '安全拦截：目标域名解析到内网地址' };
   }
   
   // 模板变量替换
@@ -3345,14 +3370,29 @@ if (require.main === module) {
 // ==========================================================
 // HTTP 路由与 API 服务
 // ==========================================================
-function jsonResponse(res, data, statusCode = 200) {
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'no-referrer'
+};
+
+function escapeHtmlText(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function jsonResponse(res, data, statusCode = 200, extraHeaders = {}) {
+  // Same-origin API: no CORS wildcard — a wildcard let any website make
+  // browsers issue credentialed-shape requests against a LAN deployment.
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS'
+    ...SECURITY_HEADERS,
+    ...extraHeaders
   });
-  res.end(JSON.stringify(data));
+  // The browser session travels in the HttpOnly cookie; never hand the
+  // raw token to page JavaScript, where any XSS could read it.
+  const body = data && typeof data === 'object' ? { ...data } : data;
+  if (body && typeof body === 'object') delete body.token;
+  res.end(JSON.stringify(body));
 }
 
 function serveStatic(res, filePath, contentType) {
@@ -3365,8 +3405,8 @@ function serveStatic(res, filePath, contentType) {
       // 若返回 HTML，动态将当前最新的系统主标题与副标题注入模板，杜绝页面刷新时回跳闪烁！
       if (contentType.includes('text/html')) {
         let htmlStr = data.toString('utf8');
-        const currentTitle = appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心';
-        const currentSubtitle = appConfig.settings?.systemSubtitle || '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机';
+        const currentTitle = escapeHtmlText(appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心');
+        const currentSubtitle = escapeHtmlText(appConfig.settings?.systemSubtitle || '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机');
         htmlStr = htmlStr.replace(/<h1 id="main-system-title">[^<]*<\/h1>/, `<h1 id="main-system-title">${currentTitle}<\/h1>`);
         htmlStr = htmlStr.replace(/(<p style="font-size: 13px; color: var\(--text-muted\); margin-top: 2px;">)[^<]*(<\/p>)/, `$1${currentSubtitle}$2`);
         htmlStr = htmlStr.replace(/<title>[^<]*<\/title>/, `<title>${currentTitle} - 多账号保活控制台<\/title>`);
@@ -3374,18 +3414,28 @@ function serveStatic(res, filePath, contentType) {
       }
       res.writeHead(200, {
         'Content-Type': contentType,
-        'Cache-Control': 'no-store, must-revalidate'
+        'Cache-Control': 'no-store, must-revalidate',
+        ...SECURITY_HEADERS
       });
       res.end(content);
     }
   });
 }
 
+const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB: prevents unbounded-body memory DoS
+
 function parseJsonBody(req) {
   return new Promise((resolve) => {
     let body = '';
-    req.on('data', chunk => { body += chunk; });
+    let size = 0;
+    let oversized = false;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > MAX_JSON_BODY_BYTES) { oversized = true; return; }
+      body += chunk;
+    });
     req.on('end', () => {
+      if (oversized) { resolve({}); return; }
       try {
         resolve(JSON.parse(body || '{}'));
       } catch (e) {
@@ -3395,14 +3445,45 @@ function parseJsonBody(req) {
   });
 }
 
+// Dashboard login rate limiting: max 5 failed attempts per IP+username
+// per 10 minutes. Successful login clears the counter.
+const loginFailures = new Map();
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+function loginRateKey(req, username) {
+  const ip = (req.socket && req.socket.remoteAddress) || '';
+  return `${ip}|${String(username || '').toLowerCase()}`;
+}
+function isLoginRateLimited(req, username) {
+  const rec = loginFailures.get(loginRateKey(req, username));
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > LOGIN_WINDOW_MS) { loginFailures.delete(loginRateKey(req, username)); return false; }
+  return rec.count >= LOGIN_MAX_FAILURES;
+}
+function recordLoginFailure(req, username) {
+  // Keep the map bounded: drop expired entries when it grows large.
+  if (loginFailures.size > 1000) {
+    const now = Date.now();
+    for (const [k, v] of loginFailures.entries()) {
+      if (now - v.firstAt > LOGIN_WINDOW_MS) loginFailures.delete(k);
+    }
+  }
+  const key = loginRateKey(req, username);
+  const rec = loginFailures.get(key);
+  if (!rec || Date.now() - rec.firstAt > LOGIN_WINDOW_MS) loginFailures.set(key, { count: 1, firstAt: Date.now() });
+  else rec.count++;
+}
+function clearLoginFailures(req, username) {
+  loginFailures.delete(loginRateKey(req, username));
+}
+
 function getSessionFromReq(req, parsedUrl = null) {
   const authHeader = req.headers['authorization'] || '';
   let token = authHeader.replace(/^Bearer\s+/i, '').trim();
-  if (!token && parsedUrl) {
-    token = parsedUrl.searchParams.get('token') || '';
-  }
+  // Session cookie (HttpOnly) is the browser path. URL query tokens are
+  // no longer accepted: they leak into history, logs and Referer.
   if (!token && req.headers.cookie) {
-    const m = req.headers.cookie.match(/(?:^|;\s*)token=([^;]+)/);
+    const m = req.headers.cookie.match(/(?:^|;\s*)ctyun_session=([^;]+)/) || req.headers.cookie.match(/(?:^|;\s*)token=([^;]+)/);
     if (m) token = decodeURIComponent(m[1]);
   }
   const session = authManager.verifySession(token);
@@ -3410,6 +3491,17 @@ function getSessionFromReq(req, parsedUrl = null) {
     session.token = token;
   }
   return session;
+}
+
+const SESSION_COOKIE_NAME = 'ctyun_session';
+function sessionCookieHeader(token, remember) {
+  const parts = [`${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`, 'Path=/', 'HttpOnly', 'SameSite=Strict'];
+  if (process.env.CTYUN_COOKIE_SECURE === '1') parts.push('Secure');
+  if (remember) parts.push(`Max-Age=${30 * 24 * 3600}`);
+  return parts.join('; ');
+}
+function clearSessionCookieHeader() {
+  return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`;
 }
 
 // 缓存与代理天翼云电脑官方 Web 资产与模板
@@ -3473,6 +3565,17 @@ async function proxyStaticAsset(res, targetUrl) {
     else if (targetUrl.endsWith('.ico')) contentType = 'image/x-icon';
 
     if (buffer.length < 20 * 1024 * 1024) {
+      // Bound the cache: at most 100 entries / ~64 MiB, evicting oldest
+      // first (Map preserves insertion order) so a long-running process
+      // cannot grow it without limit.
+      let totalBytes = 0;
+      for (const v of ctyunStaticCache.values()) totalBytes += v.buffer.length;
+      while (ctyunStaticCache.size >= 100 || totalBytes + buffer.length > 64 * 1024 * 1024) {
+        const oldest = ctyunStaticCache.keys().next().value;
+        if (!oldest) break;
+        totalBytes -= ctyunStaticCache.get(oldest).buffer.length;
+        ctyunStaticCache.delete(oldest);
+      }
       ctyunStaticCache.set(targetUrl, { buffer, contentType });
     }
 
@@ -3500,6 +3603,22 @@ const server = http.createServer(async (req, res) => {
     });
     res.end();
     return;
+  }
+
+  // CSRF guard for the cookie-based session: state-changing requests
+  // carrying a browser Origin must come from this same host. Requests
+  // without an Origin header (curl, server-to-server) are unaffected.
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const origin = req.headers.origin;
+    if (origin) {
+      let originHost = null;
+      try { originHost = new URL(origin).host; } catch (e) { /* malformed */ }
+      if (!originHost || originHost !== req.headers.host) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS });
+        res.end(JSON.stringify({ success: false, error: '跨站请求已被拒绝' }));
+        return;
+      }
+    }
   }
 
   // 判断商品是否需要绑定云电脑
@@ -3677,9 +3796,10 @@ function rewardNeedsDesktop(prodId, prodType) {
   // 7. 前台网页生命周期与心跳保活双向感知感知探针
   // 打开页面每 5 秒发送心跳证明用户正在操作；页面关闭/离开时立即通知后台恢复保活守护
   const accId = ${JSON.stringify(acc.id)};
-  const token = ${JSON.stringify(session.token || '')};
+  // Session rides in the HttpOnly cookie; same-origin fetch/sendBeacon
+  // carry it automatically, so no token is embedded in this page.
   function sendWebHeartbeat() {
-    fetch('/api/accounts/' + accId + '/web-active?token=' + encodeURIComponent(token), { method: 'POST' }).catch(() => {});
+    fetch('/api/accounts/' + accId + '/web-active', { method: 'POST' }).catch(() => {});
   }
   sendWebHeartbeat();
   const webHbTimer = setInterval(sendWebHeartbeat, 5000);
@@ -3687,9 +3807,9 @@ function rewardNeedsDesktop(prodId, prodType) {
   window.addEventListener('beforeunload', function() {
     clearInterval(webHbTimer);
     if (navigator.sendBeacon) {
-      navigator.sendBeacon('/api/accounts/' + accId + '/web-close?token=' + encodeURIComponent(token));
+      navigator.sendBeacon('/api/accounts/' + accId + '/web-close');
     } else {
-      fetch('/api/accounts/' + accId + '/web-close?token=' + encodeURIComponent(token), { method: 'POST', keepalive: true }).catch(() => {});
+      fetch('/api/accounts/' + accId + '/web-close', { method: 'POST', keepalive: true }).catch(() => {});
     }
   });
 })();
@@ -3771,6 +3891,9 @@ function rewardNeedsDesktop(prodId, prodType) {
         for (const [k, v] of Object.entries(req.headers)) {
           const lk = k.toLowerCase();
           if (lk === 'host' || lk === 'origin' || lk === 'referer' || lk === 'content-length') continue;
+          // Never forward this dashboard's own credentials upstream:
+          // its session token travels in Authorization / Cookie headers.
+          if (lk === 'authorization' || lk === 'cookie') continue;
           outgoingHeaders[k] = v;
         }
         outgoingHeaders['host'] = parsedTarget.host;
@@ -3784,7 +3907,7 @@ function rewardNeedsDesktop(prodId, prodType) {
         const proxyReq = clientModule.request(targetUrl, {
           method: req.method,
           headers: outgoingHeaders,
-          rejectUnauthorized: false
+          rejectUnauthorized: true
         }, proxyRes => {
           const respHeaders = {};
           for (const [k, v] of Object.entries(proxyRes.headers)) {
@@ -3917,11 +4040,17 @@ function rewardNeedsDesktop(prodId, prodType) {
   // 3. 用户系统 (登录、注册、修改个人密码、当前用户状态)
   if (req.method === 'POST' && pathname === '/api/auth/login') {
     const body = await parseJsonBody(req);
-    const remember = body.remember === true; // "30 天内免登录"勾选 ⇒ 会话落盘 + 前端持久存储
+    if (isLoginRateLimited(req, body.username)) {
+      jsonResponse(res, { success: false, error: '登录失败次数过多，请 10 分钟后再试' }, 429);
+      return;
+    }
+    const remember = body.remember === true; // "30 天内免登录"勾选 ⇒ 会话落盘 + 持久 Cookie
     const result = authManager.login(body.username, body.password, remember);
+    if (!result.success) recordLoginFailure(req, body.username);
     if (result.success) {
+      clearLoginFailures(req, body.username);
       appendLog('Auth', `用户 [${body.username}] 登录成功${remember ? '（已勾选 30 天内免登录）' : ''}`, 'info');
-      jsonResponse(res, result);
+      jsonResponse(res, result, 200, { 'Set-Cookie': sessionCookieHeader(result.token, remember) });
     } else {
       jsonResponse(res, result, 400);
     }
@@ -3935,7 +4064,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       authManager.destroySession(session.token);
       appendLog('Auth', `用户 [${session.username}] 已退出登录（会话已吊销）`, 'info');
     }
-    jsonResponse(res, { success: true, message: '已退出登录' });
+    jsonResponse(res, { success: true, message: '已退出登录' }, 200, { 'Set-Cookie': clearSessionCookieHeader() });
     return;
   }
 
@@ -3944,7 +4073,7 @@ function rewardNeedsDesktop(prodId, prodType) {
     const result = authManager.register(body.username, body.password);
     if (result.success) {
       appendLog('Auth', `新用户 [${body.username}] 注册成功 (默认配额: ${result.user.maxQuota}台)`, 'success');
-      jsonResponse(res, result, 201);
+      jsonResponse(res, result, 201, { 'Set-Cookie': sessionCookieHeader(result.token, false) });
     } else {
       jsonResponse(res, result, 400);
     }
@@ -3960,11 +4089,18 @@ function rewardNeedsDesktop(prodId, prodType) {
     }
     const body = await parseJsonBody(req);
     const newPwd = (body.newPassword || '').trim();
-    if (!newPwd || newPwd.length < 5) {
-      jsonResponse(res, { error: '新密码长度至少5位' }, 400);
+    if (!newPwd || newPwd.length < 8) {
+      jsonResponse(res, { error: '新密码长度至少8位' }, 400);
+      return;
+    }
+    // Require the current password, so a stolen session alone cannot
+    // silently take over the account by resetting its password.
+    if (!body.oldPassword || !authManager.verifyUserPassword(session.userId, body.oldPassword)) {
+      jsonResponse(res, { error: '当前密码不正确' }, 400);
       return;
     }
     authManager.updateUserPassword(session.userId, newPwd);
+    authManager.revokeUserSessions(session.userId, session.token);
     appendLog('Auth', `用户 [${session.username}] 修改了自己的登录密码`, 'info');
     jsonResponse(res, { success: true, message: '密码修改成功' });
     return;
@@ -3981,6 +4117,13 @@ function rewardNeedsDesktop(prodId, prodType) {
     const newAvatar = (body.avatar || '').trim();
     if (!newAvatar) {
       jsonResponse(res, { error: '头像内容不能为空' }, 400);
+      return;
+    }
+    // Avatars are a short text/emoji label (UI caps input at 6 chars);
+    // reject oversized values so the config and every /me response
+    // cannot be bloated through this field.
+    if ([...newAvatar].length > 16) {
+      jsonResponse(res, { error: '头像内容过长' }, 400);
       return;
     }
     const ok = authManager.updateUserAvatar(session.userId, newAvatar);
@@ -5704,10 +5847,8 @@ function rewardNeedsDesktop(prodId, prodType) {
       const targetUrl = `https://pc.ctyun.cn/#/desktop?id=${encodeURIComponent(b64Id)}`;
 
       const displayCfg = acc.displayConfig || { width: 2560, height: 1440, scale: 150 };
-      const sessionToken = getSessionFromReq(req)?.token || (parsedUrl.searchParams.get('token') || '');
-
-      // 直通操作页面入口 URL (带授权 Token 和云电脑 ID)
-      const directViewUrl = `/desktop-view?accId=${accId}&token=${encodeURIComponent(sessionToken || '')}&desktopId=${encodeURIComponent(objId)}`;
+      // 直通操作页面入口 URL (会话走 HttpOnly Cookie，URL 不再带 Token)
+      const directViewUrl = `/desktop-view?accId=${accId}&desktopId=${encodeURIComponent(objId)}`;
 
       // 构造免密直达认证包 (localStorage.authData + web_device_code + authExpiredAt)
       const authDataObj = {

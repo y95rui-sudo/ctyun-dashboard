@@ -4,7 +4,9 @@ let availableRewards = [];
 let autoScroll = true;
 let eventSource = null;
 let currentUser = null;
-let currentAuthToken = localStorage.getItem("ctyun_auth_token") || sessionStorage.getItem("ctyun_auth_token") || "";
+// 会话令牌由服务端下发到 HttpOnly Cookie，页面脚本无法读取（防 XSS 窃取）；
+// 升级时顺手清掉旧版本写进 Web Storage 的令牌。
+try { localStorage.removeItem("ctyun_auth_token"); sessionStorage.removeItem("ctyun_auth_token"); } catch (e) {}
 let allReceivedLogs = [];
 // 【2026-09-25 用户要求·第六轮】已渲染日志行的注册表：行身份键 → HTMLElement。
 // 为什么必须有它：SSE 在**每次连接/重连**都会重发最近 80 条历史，而旧代码里
@@ -29,12 +31,9 @@ let smsCountdown = 0;
 let currentPowerDesktopId = '';
 let currentPowerAccountDesktops = [];
 
-// 请求包装：自动携带 token
+// 请求包装：同源 fetch 自动携带 HttpOnly 会话 Cookie，无需手动附带令牌
 async function authFetch(url, options = {}) {
   options.headers = options.headers || {};
-  if (currentAuthToken) {
-    options.headers["Authorization"] = `Bearer ${currentAuthToken}`;
-  }
   return fetch(url, options);
 }
 
@@ -119,8 +118,9 @@ async function checkCurrentUser() {
   const dropdownUsername = document.getElementById("dropdown-username");
   const menuAdminUsers = document.getElementById("menu-admin-users");
 
-  // 如果本地有持久化凭据，提前恢复界面，消除刷新时 1~2 秒由于异步网络导致的“白屏返回登录界面”闪烁等待！
-  if (currentAuthToken) {
+  // 若上次处于登录态，提前恢复界面，消除刷新时 1~2 秒由于异步网络导致的“白屏返回登录界面”闪烁等待！
+  // 这里只存一个非敏感的界面提示标记，真正的登录态以 /api/auth/me（Cookie 会话）为准。
+  if (localStorage.getItem("ctyun_ui_logged_in") === "1") {
     if (authBtn) authBtn.classList.add("hidden");
     if (loggedActionsGroup) loggedActionsGroup.classList.remove("hidden");
     if (statsGrid) statsGrid.classList.remove("hidden");
@@ -181,6 +181,7 @@ async function checkCurrentUser() {
       initLogStream();
     } else {
       currentUser = null;
+      try { localStorage.removeItem("ctyun_ui_logged_in"); } catch (e) {}
       if (authBtn) {
         authBtn.classList.remove("hidden");
         authBtn.innerText = "🔑 立即登录";
@@ -204,7 +205,7 @@ async function checkCurrentUser() {
       }
     }
   } catch (e) {
-    if (!currentAuthToken) {
+    if (!currentUser) {
       if (authBtn) authBtn.classList.remove("hidden");
       if (loggedActionsGroup) loggedActionsGroup.classList.add("hidden");
       if (statsGrid) statsGrid.classList.add("hidden");
@@ -3829,9 +3830,8 @@ async function launchWebDesktop(accId, targetDesktopId = '') {
       return;
     }
 
-    const token = currentAuthToken || localStorage.getItem('ctyun_auth_token') || sessionStorage.getItem('ctyun_auth_token') || '';
     const directViewParam = targetDesktopId ? `&desktopId=${encodeURIComponent(targetDesktopId)}` : '';
-    const launchUrl = data.directViewUrl || `/desktop-view?accId=${accId}&token=${encodeURIComponent(token)}${directViewParam}`;
+    const launchUrl = data.directViewUrl || `/desktop-view?accId=${accId}${directViewParam}`;
 
     // 智能设备检测：手机/移动端 (屏幕宽度 <= 768 或触屏移动设备)
     const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) || window.innerWidth <= 768;
@@ -4374,7 +4374,7 @@ async function initLogStream() {
   const statusSpan = document.getElementById("log-status");
 
   // 未登录时直接不连接日志，保持静默
-  if (!currentAuthToken) {
+  if (!currentUser) {
     statusSpan.innerText = "未登录";
     statusSpan.className = "badge badge-offline";
     return;
@@ -4385,8 +4385,8 @@ async function initLogStream() {
     eventSource = null;
   }
 
-  // 仅通过单一的 SSE 流实时推送与初始化历史日志，彻底消除“历史请求+初始流”造成的二次重复！
-  const sseUrl = `/api/logs/stream?token=${encodeURIComponent(currentAuthToken)}`;
+  // 仅通过单一的 SSE 流实时推送与初始化历史日志；同源 EventSource 自动携带会话 Cookie
+  const sseUrl = `/api/logs/stream`;
   eventSource = new EventSource(sseUrl);
 
   eventSource.onopen = () => {
@@ -4493,7 +4493,7 @@ function htmlToPlainTitle(html) {
 // 配置备份与还原 (JSON 导入/导出)
 // ==========================================
 function openReleaseNotesModal() {
-  if (!currentUser && !currentAuthToken) {
+  if (!currentUser) {
     showToast("请先登录账号后再查看版本更新介绍！", "warning");
     openAuthModal();
     return;
@@ -4502,7 +4502,7 @@ function openReleaseNotesModal() {
 }
 
 function openBackupModal() {
-  if (!currentAuthToken) {
+  if (!currentUser) {
     showToast("请先登录后再进行配置备份与还原", "error");
     openAuthModal();
     return;
@@ -4609,8 +4609,8 @@ async function submitAuth() {
   }
 
   const endpoint = authMode === "login" ? "/api/auth/login" : "/api/auth/register";
-  // 【2026-09-28】30 天免登录：勾选 ⇒ 会话落盘（服务端）+ localStorage（浏览器侧）；
-  // 不勾选 ⇒ 仅 sessionStorage（关闭浏览器即失效）+ 服务端内存会话（容器重启即失效）。
+  // 30 天免登录：勾选 ⇒ 服务端会话落盘 + HttpOnly Cookie 带 30 天 Max-Age；
+  // 不勾选 ⇒ 浏览器会话 Cookie（关浏览器即失效）+ 服务端内存会话（容器重启即失效）。
   const rememberEl = document.getElementById("auth-remember");
   const remember = !!(rememberEl && rememberEl.checked);
 
@@ -4623,16 +4623,10 @@ async function submitAuth() {
     const data = await res.json();
 
     if (res.ok && data.success) {
-      currentAuthToken = data.token;
-      try {
-        if (remember) {
-          localStorage.setItem("ctyun_auth_token", data.token);
-          sessionStorage.removeItem("ctyun_auth_token");
-        } else {
-          sessionStorage.setItem("ctyun_auth_token", data.token);
-          localStorage.removeItem("ctyun_auth_token");
-        }
-      } catch (e) { /* 隐私模式等存储不可用时仅内存生效 */ }
+      // 会话令牌已由服务端写入 HttpOnly Cookie（勾选免登录时带 30 天
+      // Max-Age，否则为浏览器会话 Cookie），前端不再保存任何令牌；
+      // 这里只记一个界面提示标记，用于刷新时提前恢复界面。
+      try { localStorage.setItem("ctyun_ui_logged_in", "1"); } catch (e) {}
       showToast(authMode === "login" ? `欢迎回来，${data.user.username}！` : `注册成功，欢迎加入！`, "success");
       closeModal("auth-modal");
       // 立即前端就地置为已登录，彻底消除任何 DOM 刷新等待延迟！
@@ -4677,15 +4671,10 @@ async function submitAuth() {
 }
 
 function logoutUser() {
-  // 【2026-09-28】退出必须**显式吊销服务端会话**：免登录会话已落盘，
-  // 只清浏览器存储的话，容器重启后旧 token 依然有效（等于"退不掉"）。
-  const token = currentAuthToken || localStorage.getItem("ctyun_auth_token") || sessionStorage.getItem("ctyun_auth_token") || "";
-  if (token) {
-    fetch("/api/auth/logout", { method: "POST", headers: { "Authorization": "Bearer " + token } }).catch(() => {});
-  }
-  currentAuthToken = "";
-  localStorage.removeItem("ctyun_auth_token");
-  sessionStorage.removeItem("ctyun_auth_token");
+  // 退出必须**显式吊销服务端会话**并清掉会话 Cookie：免登录会话已落盘，
+  // 只清本地状态的话，容器重启后旧会话依然有效（等于"退不掉"）。
+  fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+  try { localStorage.removeItem("ctyun_ui_logged_in"); localStorage.removeItem("ctyun_auth_token"); sessionStorage.removeItem("ctyun_auth_token"); } catch (e) {}
   currentUser = null;
   if (eventSource) {
     try { eventSource.close(); } catch (e) {}
@@ -4871,11 +4860,16 @@ async function submitChangeUsername() {
 }
 
 async function submitChangePassword() {
+  const p0 = document.getElementById("old-user-pwd").value;
   const p1 = document.getElementById("new-user-pwd").value.trim();
   const p2 = document.getElementById("confirm-user-pwd").value.trim();
 
-  if (!p1 || p1.length < 5) {
-    showToast("新密码长度不能少于5位", "error");
+  if (!p0) {
+    showToast("请输入当前密码", "error");
+    return;
+  }
+  if (!p1 || p1.length < 8) {
+    showToast("新密码长度不能少于8位", "error");
     return;
   }
   if (p1 !== p2) {
@@ -4887,7 +4881,7 @@ async function submitChangePassword() {
     const res = await authFetch("/api/auth/change-password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ newPassword: p1 })
+      body: JSON.stringify({ oldPassword: p0, newPassword: p1 })
     });
     const data = await res.json();
     if (res.ok && data.success) {

@@ -6,12 +6,23 @@ services:
     image: ctyun-dashboard:latest
     container_name: ctyun-dashboard
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "8571:8571"
+      # Hardened default: only reachable from this host (put a TLS reverse
+      # proxy in front for remote access). For trusted-LAN access change to
+      # "8571:8571" — and change the default admin password first.
+      - "127.0.0.1:8571:8571"
     environment:
       - TZ=Asia/Shanghai
       - PORT=8571
       - CTYUN_DATA_DIR=/app/data
+      # Optional: set the initial admin password on FIRST start only
+      # (ignored once an admin exists). Leave unset to use the default,
+      # which you must then change immediately after first login.
+      - CTYUN_ADMIN_PASSWORD=${CTYUN_ADMIN_PASSWORD:-}
     volumes:
       - ./data:/app/data
       # 📡 移动公众（公众版）：镜像已内置公开签名常量，默认开箱即用，无需任何额外配置。

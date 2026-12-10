@@ -2020,7 +2020,7 @@ test('行为：30 天免登录 —— 勾选会话说盘且重启可恢复；未
   assert.strictEqual(a4.verifySession('deadbeef'), null, '过期会话不得可验证');
 });
 
-test('静态：免登录全链路接线（服务端 sessionStore/remember/logout + 前端勾选与双存储分流）', () => {
+test('静态：免登录全链路接线（服务端 sessionStore/remember/logout + 前端勾选与 HttpOnly Cookie 分流）', () => {
   const serverJs = read('server.js');
   const appJs2 = read('app/static/app.js');
   const html = read('app/static/index.html');
@@ -2040,20 +2040,20 @@ test('静态：免登录全链路接线（服务端 sessionStore/remember/logout
   assert.ok(/restoreSessions\(\) \{/.test(authJs) && /this\.restoreSessions\(\);/.test(authJs), '构造时必须恢复磁盘会话');
   assert.ok(/if \(!s\.remember\) continue;/.test(authJs), '只有 remember 会话允许落盘');
   assert.ok(/destroySession\(token\) \{/.test(authJs), '必须有 destroySession');
-  // ③ 前端：勾选框 + remember 透传 + 双存储分流 + 登出清双存储并吊销
+  // ③ 前端：勾选框 + remember 透传；令牌走 HttpOnly Cookie，前端不得再存令牌
   assert.ok(/id="auth-remember"/.test(html) && /30 天内免登录/.test(html), '登录框必须有"30 天内免登录"勾选项');
   assert.ok(/JSON\.stringify\(\{ username, password, remember \}\)/.test(appJs2), '提交必须带上 remember');
   assert.ok(
-    /localStorage\.setItem\("ctyun_auth_token", data\.token\);\n\s*sessionStorage\.removeItem\("ctyun_auth_token"\);/.test(appJs2),
-    '勾选 ⇒ localStorage 并清掉 sessionStorage'
+    !/setItem\("ctyun_auth_token"/.test(appJs2),
+    '前端不得再把会话令牌写入 Web Storage（HttpOnly Cookie 迁移后）'
   );
   assert.ok(
-    /sessionStorage\.setItem\("ctyun_auth_token", data\.token\);\n\s*localStorage\.removeItem\("ctyun_auth_token"\);/.test(appJs2),
-    '未勾选 ⇒ sessionStorage 并清掉 localStorage'
+    /sessionCookieHeader\(result\.token, remember\)/.test(serverJs) && /HttpOnly/.test(serverJs) && /SameSite=Strict/.test(serverJs),
+    '登录必须下发 HttpOnly + SameSite=Strict 的会话 Cookie，且按 remember 决定持久期'
   );
   assert.ok(
-    /fetch\("\/api\/auth\/logout"/.test(appJs2) && /sessionStorage\.removeItem\("ctyun_auth_token"\)/.test(appJs2),
-    '登出必须吊销服务端会话并清空两个存储'
+    /fetch\("\/api\/auth\/logout"/.test(appJs2) && /clearSessionCookieHeader\(\)/.test(serverJs),
+    '登出必须吊销服务端会话并清除会话 Cookie'
   );
 });
 

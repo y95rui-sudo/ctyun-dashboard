@@ -38,7 +38,7 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone &
         ca-certificates python3 python3-pip && \
     pip3 install --no-cache-dir --break-system-packages \
         -i https://pypi.tuna.tsinghua.edu.cn/simple \
-        requests pycryptodome && \
+        requests==2.32.5 pycryptodome==3.23.0 && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache
 
 # 从构建阶段拷贝极速轻量 node_modules
@@ -55,3 +55,5 @@ EXPOSE 8571
 VOLUME ["/app/data"]
 
 CMD ["node", "server.js"]
+
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD node -e "fetch('http://127.0.0.1:8571/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"

@@ -1,7 +1,36 @@
 const crypto = require('crypto');
 
-function hashPassword(password, salt = 'ctyun_salt_2026') {
-  return crypto.createHash('sha256').update(password + salt).digest('hex');
+// Password hashing (hardened): scrypt with a per-password random salt.
+// Stored format: scrypt$<saltHex>$<hashHex>. Legacy SHA-256 hashes (fixed
+// salt, from older versions) are still verified by verifyPassword() so
+// existing accounts keep working, and are upgraded on successful login.
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(password), salt, 64);
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+function verifyPassword(password, stored) {
+  if (!stored || typeof stored !== 'string') return false;
+  try {
+    if (stored.startsWith('scrypt$')) {
+      const [, saltHex, hashHex] = stored.split('$');
+      const expected = Buffer.from(hashHex, 'hex');
+      const actual = crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), expected.length);
+      return crypto.timingSafeEqual(actual, expected);
+    }
+    // Legacy: SHA-256(password + fixed salt)
+    const legacy = crypto.createHash('sha256').update(String(password) + 'ctyun_salt_2026').digest('hex');
+    const a = Buffer.from(legacy, 'utf8');
+    const b = Buffer.from(stored, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch (e) {
+    return false;
+  }
+}
+
+function isLegacyHash(stored) {
+  return typeof stored === 'string' && !stored.startsWith('scrypt$');
 }
 
 class AuthManager {
@@ -73,7 +102,10 @@ class AuthManager {
       maxQuota: user.maxQuota || 2,
       remember: !!remember, // 勾选"30 天内免登录"才落盘
       createdAt: now,
-      expiresAt: now + 30 * 24 * 3600 * 1000 // 30天
+      // Only "remember me" sessions get 30 days; a normal session is a
+      // working session and expires after 12 hours, so a copied token
+      // does not stay valid for a month by default.
+      expiresAt: now + (remember ? 30 * 24 * 3600 * 1000 : 12 * 3600 * 1000)
     };
     this.sessions.set(token, session);
     if (session.remember) this._persistSessions();
@@ -109,9 +141,13 @@ class AuthManager {
     const user = (cfg.users || []).find(u => u.username === username);
     if (!user) return { success: false, error: '用户不存在' };
 
-    const hash = hashPassword(password);
-    if (user.passwordHash !== hash) {
+    if (!verifyPassword(password, user.passwordHash)) {
       return { success: false, error: '密码错误' };
+    }
+    // Transparent upgrade: re-hash legacy SHA-256 hashes with scrypt on login.
+    if (isLegacyHash(user.passwordHash)) {
+      user.passwordHash = hashPassword(password);
+      this.configManager.saveConfig();
     }
 
     const token = this.createSession(user, remember);
@@ -139,10 +175,14 @@ class AuthManager {
     const hasAnyAdmin = cfg.users.some(u => u.role === 'admin');
     if (hasAnyAdmin) return;
 
+    const initialAdminPassword = process.env.CTYUN_ADMIN_PASSWORD || 'admin123';
+    if (!process.env.CTYUN_ADMIN_PASSWORD) {
+      console.warn('[Auth] Using the default initial admin password — change it immediately after first login, or set CTYUN_ADMIN_PASSWORD before first start.');
+    }
     const admin = {
       id: 'u_admin',
       username: 'admin',
-      passwordHash: hashPassword('admin123'),
+      passwordHash: hashPassword(initialAdminPassword),
       role: 'admin',
       maxQuota: 999,
       createdAt: new Date().toISOString()
@@ -163,6 +203,9 @@ class AuthManager {
     const cleanUser = username.trim();
     if (!cleanUser || !password) {
       return { success: false, error: '用户名和密码不能为空' };
+    }
+    if (String(password).length < 8) {
+      return { success: false, error: '密码长度至少8位' };
     }
 
     if (cfg.users.some(u => u.username === cleanUser)) {
@@ -289,6 +332,24 @@ class AuthManager {
     return { success: true, newUsername: cleanNew };
   }
 
+  verifyUserPassword(userId, password) {
+    const user = this.getUserById(userId);
+    if (!user) return false;
+    return verifyPassword(password, user.passwordHash);
+  }
+
+  /** Revoke all sessions for a user except (optionally) one token. */
+  revokeUserSessions(userId, exceptToken = null) {
+    let changed = false;
+    for (const [token, s] of this.sessions.entries()) {
+      if (s.userId === userId && token !== exceptToken) {
+        this.sessions.delete(token);
+        changed = true;
+      }
+    }
+    if (changed) this._persistSessions();
+  }
+
   deleteUser(userId) {
     const cfg = this.configManager.config;
     const user = (cfg.users || []).find(u => u.id === userId);
@@ -304,4 +365,4 @@ class AuthManager {
   }
 }
 
-module.exports = { AuthManager, hashPassword };
+module.exports = { AuthManager, hashPassword, verifyPassword };
